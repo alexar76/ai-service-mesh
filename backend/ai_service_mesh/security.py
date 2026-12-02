@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import hashlib
+import hmac
 import ipaddress
-import re
 import socket
 import time
 from collections import defaultdict
-from urllib.parse import urlparse, urlunparse
 
+import httpx
 from fastapi import HTTPException, Request
 
 _PRIVATE_NETS = (
@@ -51,40 +50,12 @@ def _ip_blocked(addr: str) -> bool:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return True
-    if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved:
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         return True
     for net in _PRIVATE_NETS:
         if ip in net:
             return True
     return False
-
-
-def _url_is_safe_sync(url: str, *, allow_localhost: bool = False) -> bool:
-    """DNS-resolving SSRF guard for agent endpoints (blocking — use url_is_safe_async in handlers)."""
-    if any(c in url for c in "\r\n\t\x00"):
-        return False
-    parsed = urlparse(url)
-    if parsed.scheme not in ("https", "http"):
-        return False
-    host = (parsed.hostname or "").lower()
-    if not host or host == "metadata.google.internal":
-        return False
-    if allow_localhost and host in ("localhost", "127.0.0.1") and parsed.scheme == "http":
-        return True
-    if parsed.scheme != "https":
-        return False
-    if host in ("localhost", "127.0.0.1"):
-        return False
-    if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
-        return not _ip_blocked(host)
-    try:
-        for family, _, _, _, sockaddr in socket.getaddrinfo(host, parsed.port or 443):
-            if family in (socket.AF_INET, socket.AF_INET6):
-                if _ip_blocked(sockaddr[0]):
-                    return False
-    except socket.gaierror:
-        return False
-    return True
 
 
 class UnsafeTarget(ValueError):
@@ -105,20 +76,28 @@ def pin_target(url: str, *, allow_localhost: bool = False) -> tuple[str, dict[st
     any blocked address raise UnsafeTarget — falling back to a plain hostname request
     would reopen exactly the window this closes.
     """
-    if not _url_is_safe_sync(url, allow_localhost=allow_localhost):
-        raise UnsafeTarget("endpoint failed the SSRF check at invoke time")
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if allow_localhost and host in ("localhost", "127.0.0.1"):
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise UnsafeTarget("invalid endpoint authority") from exc
+    host = parsed.raw_host.decode("ascii")
+    port = parsed.port
+    if not host or "%" in host or parsed.userinfo or (port is not None and not 1 <= port <= 65535):
+        raise UnsafeTarget("invalid endpoint authority")
+    if allow_localhost and host in ("localhost", "127.0.0.1") and parsed.scheme == "http":
+        return url, {}, {}
+    if parsed.scheme != "https" or host in ("localhost", "127.0.0.1", "metadata.google.internal"):
+        raise UnsafeTarget("endpoint failed the SSRF check")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _ip_blocked(host):
+            raise UnsafeTarget("blocked endpoint address")
         return url, {}, {}
     try:
-        ipaddress.ip_address(host)
-        return url, {}, {}                     # literal IP: validated by the check above
-    except ValueError:
-        pass
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError) as exc:
         raise UnsafeTarget(f"cannot resolve {host}") from exc
     safe_ip = None
@@ -131,22 +110,21 @@ def pin_target(url: str, *, allow_localhost: bool = False) -> tuple[str, dict[st
             safe_ip = sockaddr[0]
     if safe_ip is None:
         raise UnsafeTarget(f"{host} resolved to no usable address")
-    netloc = f"[{safe_ip}]" if ":" in safe_ip else safe_ip
-    if parsed.port:
-        netloc += f":{parsed.port}"
-    headers = {"Host": parsed.netloc}
-    extensions = {"sni_hostname": host} if parsed.scheme == "https" else {}
-    return urlunparse(parsed._replace(netloc=netloc)), headers, extensions
+    return str(parsed.copy_with(host=safe_ip)), {"Host": parsed.netloc.decode("ascii")}, {"sni_hostname": host}
 
 
 def url_is_safe(url: str, *, allow_localhost: bool = False) -> bool:
     """Synchronous SSRF check (unit tests and verification helpers)."""
-    return _url_is_safe_sync(url, allow_localhost=allow_localhost)
+    try:
+        pin_target(url, allow_localhost=allow_localhost)
+    except UnsafeTarget:
+        return False
+    return True
 
 
 async def url_is_safe_async(url: str, *, allow_localhost: bool = False) -> bool:
     """Non-blocking SSRF check for async request handlers."""
-    return await asyncio.to_thread(_url_is_safe_sync, url, allow_localhost=allow_localhost)
+    return await asyncio.to_thread(url_is_safe, url, allow_localhost=allow_localhost)
 
 
 def require_bearer(authorization: str, expected: str, *, disabled_detail: str) -> None:
@@ -155,7 +133,7 @@ def require_bearer(authorization: str, expected: str, *, disabled_detail: str) -
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer token")
     token = authorization[7:]
-    if not hmac.compare_digest(token, expected):
+    if not token.isascii() or not expected.isascii() or not hmac.compare_digest(token, expected):
         raise HTTPException(status_code=403, detail="Invalid token")
 
 

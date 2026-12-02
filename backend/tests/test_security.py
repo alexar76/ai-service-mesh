@@ -1,11 +1,15 @@
 """Security unit tests."""
 
 import pytest
+from fastapi import HTTPException
 
 from ai_service_mesh.security import (
     INSECURE_DEFAULT_TOKENS,
     RateLimiter,
+    UnsafeTarget,
     assert_production_tokens,
+    pin_target,
+    require_bearer,
     url_is_safe,
 )
 
@@ -32,6 +36,41 @@ def test_url_allows_public_https(monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
     assert url_is_safe("https://example.com/agent") is True
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://[example", "https://example.test:bad", "https://93.184.216.34:70000",
+    "http://localhost:0", "https://user:pass@example.test", "https://100.64.0.1",
+    "https://224.0.0.1",
+])
+def test_invalid_endpoint_is_refused_during_registration_and_pinning(endpoint):
+    assert not url_is_safe(endpoint, allow_localhost=True)
+    with pytest.raises(UnsafeTarget):
+        pin_target(endpoint, allow_localhost=True)
+
+
+def test_pin_uses_one_resolution_and_preserves_the_internationalized_name(monkeypatch):
+    import socket
+
+    calls = []
+
+    def resolve(host, port, **kwargs):
+        calls.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    target, headers, extensions = pin_target("https://café.example:8443/path")
+    assert calls == [("xn--caf-dma.example", 8443)]
+    assert target == "https://93.184.216.34:8443/path"
+    assert headers == {"Host": "xn--caf-dma.example:8443"}
+    assert extensions == {"sni_hostname": "xn--caf-dma.example"}
+
+
+def test_bearer_rejects_non_ascii_without_a_server_error():
+    with pytest.raises(HTTPException) as exc:
+        require_bearer("Bearer café", "ascii-token", disabled_detail="disabled")
+    assert exc.value.status_code == 403
+    require_bearer("Bearer ascii-token", "ascii-token", disabled_detail="disabled")
 
 
 def test_rate_limiter_blocks_burst():
